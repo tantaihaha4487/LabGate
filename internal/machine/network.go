@@ -1,13 +1,11 @@
 package machine
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"labgate/internal/config"
-	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -29,20 +27,11 @@ func (m *Runtime) post(ctx context.Context, endpoint string, v any) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, e := http.NewRequestWithContext(ctx, "POST", origin+"/api/webhook/"+endpoint, bytes.NewReader(b))
+	_, status, e := machineAPIRequest(ctx, origin, "POST", "/api/webhook/"+endpoint, token, "", b)
 	if e != nil {
 		return e
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, e := client.Do(req)
-	if e != nil {
-		return errors.New("webhook delivery failed")
-	}
-	defer res.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
+	if status < 200 || status >= 300 {
 		return errors.New("webhook not acknowledged")
 	}
 	return nil

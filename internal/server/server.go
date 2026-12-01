@@ -158,7 +158,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			write(w, 403, map[string]string{"error": "Administrator required"})
 			return
 		}
-		s.enroll(w, r, "")
+		s.enroll(w, r, "", r.Header.Get("X-LabGate-Enrollment-Proof"))
 		return
 	}
 	if !strings.HasPrefix(path, "/api/") {
@@ -310,12 +310,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		write(w, 200, map[string]any{"machineId": id, "status": v, "hidden": *b.Hidden})
 	case registration:
-		s.enroll(w, r, user.Email)
+		s.enroll(w, r, user.Email, "")
 	default:
 		write(w, 404, map[string]string{"error": "Not found"})
 	}
 }
-func (s *Server) enroll(w http.ResponseWriter, r *http.Request, email string) {
+func (s *Server) enroll(w http.ResponseWriter, r *http.Request, email, proof string) {
 	if r.Method == "GET" {
 		write(w, 200, readinessRecord{true, "labgate", 1, true})
 		return
@@ -329,7 +329,7 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request, email string) {
 		problem(w, e)
 		return
 	}
-	out, e := s.Core.Enroll(r.Context(), v, r.Method == "PATCH", email)
+	out, e := s.Core.Enroll(r.Context(), v, r.Method == "PATCH", email, proof)
 	if e != nil {
 		problem(w, e)
 		return

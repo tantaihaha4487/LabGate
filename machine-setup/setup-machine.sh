@@ -7,6 +7,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 readonly SCRIPT_DIRECTORY=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 readonly COMMON_INSTALL_DIRECTORY=/usr/local/lib/labgate
 readonly CONFIG_DIRECTORY=/etc/labgate
+readonly PENDING_ENROLLMENT_TOKEN=${CONFIG_DIRECTORY}/pending-enrollment-token
 readonly PAM_OPEN_HOOK_LINE='session required pam_exec.so quiet type=open_session /usr/local/sbin/guest-session-hook.sh'
 readonly PAM_CLOSE_HOOK_LINE='session required pam_exec.so quiet type=close_session /usr/local/sbin/guest-session-hook.sh'
 readonly LEGACY_PAM_HOOK_LINE='session required pam_exec.so quiet /usr/local/sbin/guest-session-hook.sh'
@@ -430,56 +431,73 @@ activate_sshd_policy() {
   fi
 }
 
-write_webhook_curl_config() {
-  local token=$1 webhook_curl_config
+new_identity_file() {
+  local destination_name=$1 temporary
+  temporary=$(mktemp "${CONFIG_DIRECTORY}/.identity.XXXXXX") || die "could not stage machine identity"
+  temporary_files+=("${temporary}")
+  chmod 0600 "${temporary}"
+  printf -v "${destination_name}" '%s' "${temporary}"
+}
 
-  [[ ${token} =~ ^[A-Za-z0-9_-]{32,128}$ ]] || die "invalid webhook token"
-  new_temporary_file webhook_curl_config
+read_pending_enrollment_token() {
+  local token extra
+  [[ -f ${PENDING_ENROLLMENT_TOKEN} && ! -L ${PENDING_ENROLLMENT_TOKEN} \
+    && $(stat -c '%u:%a' -- "${PENDING_ENROLLMENT_TOKEN}") == 0:600 ]] || return 1
   {
-    printf 'header = "Authorization: Bearer %s"\n' "${token}"
-    printf 'header = "Content-Type: application/json"\n'
-  } >"${webhook_curl_config}"
-  install -o root -g root -m 0600 \
-    "${webhook_curl_config}" "${CONFIG_DIRECTORY}/webhook-curl.conf"
+    IFS= read -r token || return 1
+    if IFS= read -r extra || [[ -n ${extra} ]]; then
+      return 1
+    fi
+  } <"${PENDING_ENROLLMENT_TOKEN}"
+  [[ ${token} =~ ^[A-Za-z0-9_-]{32,128}$ ]] || return 1
+  printf '%s' "${token}"
 }
 
 register_machine() {
-  local auth_config fingerprint=$2 pin_file request_file response_file secret=$1 token token_file
+  local fingerprint=$2 pin_file proof proof_file response secret=$1 token token_file
 
   labgate_validate_registration_secret "${secret}" \
     || die "LABGATE_REGISTRATION_SECRET must be a 20-256 character RFC 6750 b64token"
   labgate_validate_ssh_host_key_sha256 "${fingerprint}" \
     || die "local Ed25519 SSH host-key fingerprint is invalid"
-  new_temporary_file auth_config
-  new_temporary_file request_file
-  new_temporary_file response_file
-  {
-    printf 'header = "Authorization: Bearer %s"\n' "${secret}"
-    printf 'header = "Content-Type: application/json"\n'
-  } >"${auth_config}"
-  printf '{"name":"%s","tailscaleIp":"%s","sshHostKeySha256":"%s"}\n' \
-    "${machine_name}" "${tailscale_ip}" "${fingerprint}" >"${request_file}"
-
-  curl --config "${auth_config}" \
-    --fail --silent --show-error \
-    --connect-timeout 3 --max-time 10 \
-    --request POST \
-    --data-binary "@${request_file}" \
-    --output "${response_file}" \
-    --url "${api_url}/api/admin/register-machine"
-  token=$(sed -n 's/.*"webhookToken"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${response_file}")
+  if [[ ! -e ${PENDING_ENROLLMENT_TOKEN} && ! -L ${PENDING_ENROLLMENT_TOKEN} ]]; then
+    new_identity_file proof_file
+    proof=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+    [[ ${proof} =~ ^[0-9a-f]{64}$ ]] || die "could not generate a machine enrollment token"
+    printf '%s\n' "${proof}" >"${proof_file}"
+    ln -T -- "${proof_file}" "${PENDING_ENROLLMENT_TOKEN}" \
+      || die "could not save the pending enrollment token"
+    sync -f "${CONFIG_DIRECTORY}" || die "could not persist the pending enrollment token"
+  fi
+  proof=$(read_pending_enrollment_token) \
+    || die "pending enrollment token must be a root-owned 0600 file containing one valid token"
+  if ! response=$({
+    printf '%s\n%s\n' "${secret}" "${proof}"
+    printf '{"name":"%s","tailscaleIp":"%s","sshHostKeySha256":"%s"}\n' \
+      "${machine_name}" "${tailscale_ip}" "${fingerprint}"
+  } | "${SCRIPT_DIRECTORY}/../labgate-machine" installer-api register "${api_url}"); then
+    die "registration failed; preserve the pending enrollment token and check the administrator console"
+  fi
+  token=$(sed -n 's/.*"webhookToken"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"${response}")
   [[ ${token} =~ ^[A-Za-z0-9_-]{32,128}$ ]] || die "registration response did not contain a valid webhook token"
-  new_temporary_file pin_file
-  new_temporary_file token_file
+  if [[ ${token} != "${proof}" ]]; then
+    # Older servers choose the final token themselves. Preserve it in case
+    # setup is interrupted before the final identity has been published.
+    new_identity_file proof_file
+    printf '%s\n' "${token}" >"${proof_file}"
+    mv -fT -- "${proof_file}" "${PENDING_ENROLLMENT_TOKEN}"
+    sync -f "${CONFIG_DIRECTORY}" || die "could not persist the returned enrollment token"
+  fi
+  new_identity_file pin_file
+  new_identity_file token_file
   printf '%s\n' "${fingerprint}" >"${pin_file}"
   printf '%s\n' "${token}" >"${token_file}"
-  # Publish the non-secret pin marker first. If token publication is interrupted,
-  # an exact idempotent POST can recover it; the reverse order could leave a
-  # token-bearing installation that looks indistinguishable from a legacy null pin.
-  install -o root -g root -m 0600 \
-    "${pin_file}" "${CONFIG_DIRECTORY}/ssh-host-key-sha256"
-  install -o root -g root -m 0600 \
-    "${token_file}" "${CONFIG_DIRECTORY}/webhook-token"
+  # Keep the proof until the final identity is durable, so a lost response or
+  # interrupted install can safely retry with the same per-machine credential.
+  mv -fT -- "${pin_file}" "${CONFIG_DIRECTORY}/ssh-host-key-sha256"
+  mv -fT -- "${token_file}" "${CONFIG_DIRECTORY}/webhook-token"
+  sync -f "${CONFIG_DIRECTORY}" || die "could not persist the machine identity"
+  rm -f -- "${PENDING_ENROLLMENT_TOKEN}"
 }
 
 [[ ${EUID} -eq 0 ]] || die "must run as root"
@@ -904,17 +922,17 @@ fi
 tailscale_ip=$(tailscale ip -4 | sed -n '1p')
 [[ ${tailscale_ip} =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "could not determine Tailscale IPv4 address"
 
-webhook_token=
 if [[ -n ${existing_webhook_token} ]]; then
-  webhook_token=${existing_webhook_token}
   chown root:root "${CONFIG_DIRECTORY}/webhook-token"
   chmod 0600 "${CONFIG_DIRECTORY}/webhook-token"
+  if pending_token=$(read_pending_enrollment_token) && [[ ${pending_token} == "${existing_webhook_token}" ]]; then
+    rm -f -- "${PENDING_ENROLLMENT_TOKEN}"
+  fi
+  unset pending_token
 else
   [[ -n ${LABGATE_REGISTRATION_SECRET:-} ]] || die "LABGATE_REGISTRATION_SECRET is required for first registration"
   register_machine "${LABGATE_REGISTRATION_SECRET}" "${ssh_host_key_sha256}"
-  IFS= read -r webhook_token <"${CONFIG_DIRECTORY}/webhook-token"
 fi
-write_webhook_curl_config "${webhook_token}"
 
 rm -f -- \
   /var/lib/labgate/credential-issued-at \
