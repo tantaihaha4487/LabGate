@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"bytes"
+	"golang.org/x/crypto/ssh"
 	"labgate/internal/config"
 	"os"
 	"path/filepath"
@@ -27,6 +29,17 @@ func TestFirstAndRepeatedSetupNeverPrepareDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	signer, err := ssh.ParsePrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey, err := os.ReadFile(first.KeyPath + ".pub")
+	if err != nil || !bytes.Equal(publicKey, ssh.MarshalAuthorizedKey(signer.PublicKey())) {
+		t.Fatalf("expected matching provisioning public key: %v", err)
+	}
+	if err := os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
 	if err := SetupServer(path); err != nil {
 		t.Fatal(err)
 	}
@@ -34,6 +47,9 @@ func TestFirstAndRepeatedSetupNeverPrepareDatabase(t *testing.T) {
 	keyAgain, _ := os.ReadFile(again.KeyPath)
 	if again.RegistrationSecret != first.RegistrationSecret || again.CronSecret != first.CronSecret || string(keyAgain) != string(key) {
 		t.Fatal("repeat setup changed enrollment material")
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0640 {
+		t.Fatalf("repeat setup did not preserve configuration read permissions: %v", err)
 	}
 	for _, p := range []string{db, db + ".lock", db + "-wal", db + "-shm"} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {

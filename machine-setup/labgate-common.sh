@@ -25,8 +25,6 @@ readonly LABGATE_PASSWORD_LENGTH_FILE=${LABGATE_CONFIG_DIRECTORY}/password-lengt
 readonly LABGATE_GUEST_HOME_MODE_FILE=${LABGATE_CONFIG_DIRECTORY}/guest-home-mode
 readonly LABGATE_AUTH_FAILURE_BACKENDS_FILE=${LABGATE_CONFIG_DIRECTORY}/auth-failure-backends
 readonly LABGATE_SSH_HOST_KEY_SHA256_FILE=${LABGATE_CONFIG_DIRECTORY}/ssh-host-key-sha256
-readonly LABGATE_WEBHOOK_CURL_CONFIG=${LABGATE_CONFIG_DIRECTORY}/webhook-curl.conf
-readonly LABGATE_API_URL_FILE=${LABGATE_CONFIG_DIRECTORY}/api-url
 readonly LABGATE_SSH_HOST_PUBLIC_KEY=/etc/ssh/ssh_host_ed25519_key.pub
 readonly LABGATE_GUEST_HOME=/home/guest
 readonly LABGATE_GUEST_LINGER_FILE=/var/lib/systemd/linger/guest
@@ -1279,25 +1277,3 @@ labgate_migrate_legacy_outbox() (
   [[ ! -e ${LABGATE_LEGACY_OUTBOX_MIGRATION_FILE} \
     && ! -L ${LABGATE_LEGACY_OUTBOX_MIGRATION_FILE} ]]
 )
-
-labgate_post_json() {
-  local api_url endpoint=${1:-} payload=${2:-}
-
-  case "${endpoint}" in
-    session-open|session-close|credential-expired|heartbeat) ;;
-    *) return 1 ;;
-  esac
-  labgate_file_is_root_controlled "${LABGATE_API_URL_FILE}" || return 1
-  labgate_file_is_root_controlled "${LABGATE_WEBHOOK_CURL_CONFIG}" || return 1
-  IFS= read -r api_url <"${LABGATE_API_URL_FILE}" || return 1
-  labgate_validate_api_origin "${api_url}" || return 1
-
-  printf '%s' "${payload}" | curl \
-    --config "${LABGATE_WEBHOOK_CURL_CONFIG}" \
-    --fail --silent --show-error \
-    --connect-timeout 1 --max-time 2 \
-    --request POST \
-    --data-binary @- \
-    --output /dev/null \
-    --url "${api_url%/}/api/webhook/${endpoint}"
-}

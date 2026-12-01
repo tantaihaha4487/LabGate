@@ -40,6 +40,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "LabGate lifecycle helpers require root.")
 		os.Exit(1)
 	}
+	if name == "installer-api" {
+		if err := machine.InstallerAPI(ctx, args, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	m := machine.New("/", runner)
 	var e error
 	switch name {

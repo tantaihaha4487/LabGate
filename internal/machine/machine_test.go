@@ -168,6 +168,7 @@ func TestContainerRealPasswordUtilities(t *testing.T) {
 	}
 	root := t.TempDir()
 	m := New(root, passwordRunner{&fakeRunner{root: root}})
+	writeCleanupInventories(t, m)
 	for _, p := range []string{"/home", "/tmp", "/var/tmp", "/dev/shm", "/run/user"} {
 		if err := os.MkdirAll(m.path(p), 0755); err != nil {
 			t.Fatal(err)
@@ -208,6 +209,7 @@ func TestRootLifecycleAndFailSecure(t *testing.T) {
 	}
 	runner := &fakeRunner{root: root, locked: true}
 	m := New(root, runner)
+	writeCleanupInventories(t, m)
 	now := int64(1800000000)
 	m.Now = func() time.Time { return time.Unix(now, 0) }
 	for _, p := range []string{"/home", "/tmp", "/var/tmp", "/dev/shm", "/run/user"} {
@@ -299,6 +301,7 @@ func TestRootCrashDumpsDoNotOutliveGuestSession(t *testing.T) {
 	}
 	root := t.TempDir()
 	m := New(root, findRunner{&fakeRunner{root: root, locked: true}})
+	writeCleanupInventories(t, m)
 	for _, p := range []string{"/run/user", "/var/lib/systemd/coredump", "/var/crash", "/var/log/journal/0123456789abcdef0123456789abcdef"} {
 		if e := os.MkdirAll(m.path(p), 0755); e != nil {
 			t.Fatal(e)

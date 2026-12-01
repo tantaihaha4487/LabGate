@@ -3,6 +3,7 @@ package cli
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func writeKey(path string, b *pem.Block) error {
@@ -45,6 +47,17 @@ func SetupClient() error {
 var serverAsk = Ask
 
 func SetupServer(path string) error {
+	path, e := filepath.Abs(path)
+	if e != nil {
+		return e
+	}
+	if e = setupDirectory(filepath.Dir(path), true); e != nil {
+		return e
+	}
+	mode, group, e := setupConfigPermissions(path)
+	if e != nil {
+		return e
+	}
 	c, e := config.Load(path)
 	if e != nil && !os.IsNotExist(e) {
 		return e
@@ -80,9 +93,6 @@ func SetupServer(path string) error {
 	if fresh {
 		c.RegistrationSecret = store.Random(32)
 		c.CronSecret = store.Random(32)
-		if e = os.MkdirAll(filepath.Dir(c.KeyPath), 0700); e != nil {
-			return e
-		}
 		if _, e = os.Lstat(c.KeyPath); os.IsNotExist(e) {
 			_, key, e := ed25519.GenerateKey(rand.Reader)
 			if e != nil {
@@ -97,24 +107,115 @@ func SetupServer(path string) error {
 			}
 		}
 	}
-	if raw, err := os.ReadFile(c.KeyPath); err == nil {
-		if signer, err := ssh.ParsePrivateKey(raw); err == nil {
-			if err = os.WriteFile(c.KeyPath+".pub", ssh.MarshalAuthorizedKey(signer.PublicKey()), 0644); err != nil {
-				return err
-			}
-		}
+	if !filepath.IsAbs(c.KeyPath) || filepath.Clean(c.KeyPath) != c.KeyPath {
+		return errors.New("provisioner key must use a clean absolute path")
+	}
+	if e = setupDirectory(filepath.Dir(c.KeyPath), false); e != nil {
+		return e
 	}
 	if e = c.Validate(); e != nil {
 		return e
 	}
-	if e = config.Save(path, c); e != nil {
+	key, e := os.ReadFile(c.KeyPath)
+	if e != nil {
 		return e
 	}
-	if s, e := store.Open(c.Database); e == nil {
-		s.Close()
-		fmt.Println("Configuration saved. Database is ready.")
-	} else {
-		fmt.Printf("Configuration saved. Prepare the database separately:\n  labgate-migrate --config %s\n", path)
+	signer, e := ssh.ParsePrivateKey(key)
+	if e != nil {
+		return e
+	}
+	if e = writeSetupFile(c.KeyPath+".pub", ssh.MarshalAuthorizedKey(signer.PublicKey()), 0644, -1); e != nil {
+		return e
+	}
+	encoded, e := json.MarshalIndent(c, "", "  ")
+	if e != nil {
+		return e
+	}
+	if e = writeSetupFile(path, append(encoded, '\n'), mode, group); e != nil {
+		return e
+	}
+	fmt.Println("Configuration saved. Check database readiness as the server user with labgate check.")
+	return nil
+}
+
+func setupDirectory(path string, create bool) error {
+	if os.Geteuid() != 0 {
+		if create {
+			return os.MkdirAll(path, 0700)
+		}
+		return nil
+	}
+	return checkSetupDirectory(path, create, false)
+}
+
+func checkSetupDirectory(path string, create, ancestor bool) error {
+	parent := filepath.Dir(path)
+	if parent != path {
+		if err := checkSetupDirectory(parent, create, true); err != nil {
+			return err
+		}
+	}
+	info, err := os.Lstat(path)
+	if create && os.IsNotExist(err) {
+		if err = os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
+			return err
+		}
+		info, err = os.Lstat(path)
+	}
+	if err != nil {
+		return err
+	}
+	stickyAncestor := ancestor && info.Mode()&os.ModeSticky != 0
+	if !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != 0 || info.Mode().Perm()&0022 != 0 && !stickyAncestor {
+		return fmt.Errorf("server setup directory %s must be root-owned and not writable by other users", path)
 	}
 	return nil
+}
+
+func setupConfigPermissions(path string) (os.FileMode, int, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return 0600, -1, nil
+	}
+	if err != nil {
+		return 0, -1, err
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	mode := info.Mode().Perm()
+	if !info.Mode().IsRegular() || stat.Uid != uint32(os.Geteuid()) || mode != 0600 && mode != 0640 {
+		return 0, -1, errors.New("server configuration must be a private regular file owned by the setup user; use the updated installer to adopt a legacy system service configuration")
+	}
+	group := -1
+	if os.Geteuid() == 0 {
+		group = int(stat.Gid)
+	}
+	return mode, group, nil
+}
+
+// A rename in the trusted directory replaces a link entry without opening its target.
+func writeSetupFile(path string, data []byte, mode os.FileMode, group int) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".labgate-setup-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if group >= 0 {
+		if err = f.Chown(-1, group); err != nil {
+			return err
+		}
+	}
+	if err = f.Chmod(mode); err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
