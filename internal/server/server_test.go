@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -225,7 +226,7 @@ func TestHealthProbesShareOneValidation(t *testing.T) {
 	}
 }
 
-func TestRegistrationSecretCannotRekey(t *testing.T) {
+func TestRegistrationSecretAndMachineProofHaveSeparateScopes(t *testing.T) {
 	s := testServer(t)
 	admin := session(t, s, "admin@ubu.ac.th", "web")
 	pin := "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -243,27 +244,52 @@ func TestRegistrationSecretCannotRekey(t *testing.T) {
 	if _, e := s.Core.Store.DB.Exec("UPDATE machines SET status='available' WHERE id=?", id); e != nil {
 		t.Fatal(e)
 	}
-	secret := func(method string, b any) *httptest.ResponseRecorder {
+	secret := func(method string, b any, proof string) *httptest.ResponseRecorder {
 		v, _ := json.Marshal(b)
 		r := httptest.NewRequest(method, "/api/admin/register-machine", bytes.NewReader(v))
 		r.Header.Set("Authorization", "Bearer "+s.Core.Config.RegistrationSecret)
+		if proof != "" {
+			r.Header.Set("X-LabGate-Enrollment-Proof", proof)
+		}
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
 		return w
 	}
 	rekey := core.Identity{Name: "Desktop", IP: "100.64.0.99", Pin: "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA", MachineID: id, ExpectedName: "Desktop", ExpectedIP: "100.64.0.1", ExpectedPin: &pin}
-	if w := secret("PATCH", rekey); w.Code != 403 {
+	if w := secret("PATCH", rekey, ""); w.Code != 403 {
 		t.Fatal("registration secret rekeyed a machine", w.Code, w.Body.String())
 	}
 	var ip, stored string
 	if e := s.Core.Store.DB.QueryRow("SELECT tailscale_ip,webhook_token FROM machines WHERE id=?", id).Scan(&ip, &stored); e != nil || ip != "100.64.0.1" || stored != token {
 		t.Fatal("machine identity changed", ip, e)
 	}
-	var again map[string]any
-	if w := secret("POST", identity); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &again) != nil || again["webhookToken"] != token {
-		t.Fatal("idempotent enrollment broken", w.Code, w.Body.String())
+	for _, proof := range []string{"", strings.Repeat("b", 64)} {
+		if w := secret("POST", identity, proof); w.Code != http.StatusConflict || bytes.Contains(w.Body.Bytes(), []byte(token)) {
+			t.Fatal("existing enrollment must require matching machine proof", w.Code)
+		}
+	}
+	for _, w := range []*httptest.ResponseRecorder{
+		secret("POST", identity, token),
+		request(s, "POST", "/api/admin/register-machine", admin, "web", identity, true),
+	} {
+		var result map[string]string
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil || result["webhookToken"] != token {
+			t.Fatal("authorized enrollment recovery failed", w.Code)
+		}
 	}
 	if w := request(s, "PATCH", "/api/admin/register-machine", admin, "web", rekey, true); w.Code != 200 {
 		t.Fatal("admin rekey broken", w.Code, w.Body.String())
+	}
+	newIdentity := core.Identity{Name: "New desktop", IP: "100.64.0.3", Pin: pin}
+	newProof := strings.Repeat("c", 64)
+	for i := 0; i < 2; i++ {
+		var result map[string]string
+		if w := secret("POST", newIdentity, newProof); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil || result["webhookToken"] != newProof {
+			t.Fatal("fresh enrollment with retry proof failed", w.Code)
+		}
+	}
+	legacyIdentity := core.Identity{Name: "Older installer", IP: "100.64.0.4", Pin: "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA"}
+	if w := secret("POST", legacyIdentity, ""); w.Code != http.StatusOK {
+		t.Fatal("a fresh machine using an older installer should still enroll", w.Code)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -145,11 +144,10 @@ func TestSignInSurvivesSharedLimiterExhaustion(t *testing.T) {
 	}
 }
 
-// Unauthenticated pairing floods stay bounded and cannot evict an approved pairing.
-func TestCLIPairingFloodIsBoundedAndKeepsApprovals(t *testing.T) {
+func TestCLIPairingPersistsOnlyApprovals(t *testing.T) {
 	s := testServer(t)
 	start := func() (string, string, string) {
-		secret := strings.Repeat("s", 32) + fmt.Sprint(time.Now().UnixNano())
+		secret := strings.Repeat("s", 32)
 		r := httptest.NewRequest("POST", "/api/cli/start", strings.NewReader(`{"secret":"`+secret+`"}`))
 		r.RemoteAddr = "127.0.0.1:40000"
 		w := httptest.NewRecorder()
@@ -162,20 +160,71 @@ func TestCLIPairingFloodIsBoundedAndKeepsApprovals(t *testing.T) {
 		return v.ID, v.Code, secret
 	}
 	id, code, secret := start()
+	otherID, otherCode, otherSecret := start()
+	if w := request(s, "POST", "/api/cli/poll", "", "", map[string]string{"id": id, "secret": secret}, false); w.Code != 202 {
+		t.Fatal("terminal should wait for administrator approval", w.Code, w.Body.String())
+	}
+	var stored int
+	if err := s.Core.Store.DB.QueryRow("SELECT COUNT(*) FROM go_pairings").Scan(&stored); err != nil || stored != 0 {
+		t.Fatalf("anonymous starts saved %d records, query error %v", stored, err)
+	}
 	admin := session(t, s, "admin@ubu.ac.th", "web")
-	if w := request(s, "POST", "/api/cli/approve", admin, "web", map[string]string{"code": code}, true); w.Code != 200 {
-		t.Fatal("approval failed", w.Code, w.Body.String())
+	for _, pair := range []struct{ id, code, secret string }{{otherID, otherCode, otherSecret}, {id, code, secret}} {
+		approve := func() *httptest.ResponseRecorder {
+			return request(s, "POST", "/api/cli/approve", admin, "web", map[string]string{"code": pair.code}, true)
+		}
+		if w := approve(); w.Code != 200 {
+			t.Fatal("approval failed", w.Code, w.Body.String())
+		}
+		w := request(s, "POST", "/api/cli/poll", "", "", map[string]string{"id": pair.id, "secret": pair.secret}, false)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "token") {
+			t.Fatal("approved terminal did not receive a session", w.Code, w.Body.String())
+		}
+		if w := approve(); w.Code != 400 {
+			t.Fatal("consumed approval should remain closed", w.Code, w.Body.String())
+		}
 	}
-	for i := 0; i < maxPendingPairings+50; i++ {
-		start()
+	if err := s.Core.Store.DB.QueryRow("SELECT COUNT(*) FROM go_pairings WHERE approved_at IS NOT NULL AND email IS NULL").Scan(&stored); err != nil || stored != 2 {
+		t.Fatalf("expected two consumed records, got %d, query error %v", stored, err)
 	}
-	var pending int
-	s.Core.Store.DB.QueryRow("SELECT COUNT(*) FROM go_pairings WHERE approved_at IS NULL").Scan(&pending)
-	if pending > maxPendingPairings {
-		t.Fatalf("pending pairings unbounded: %d", pending)
+}
+
+func TestBrowserSignOutClearsAndRevokesTheSession(t *testing.T) {
+	s := testServer(t)
+	raw := session(t, s, "admin@ubu.ac.th", "web")
+	w := request(s, "POST", "/api/auth/sign-out", raw, "web", nil, true)
+	cookies := w.Result().Cookies()
+	if w.Code != 200 || len(cookies) != 1 || cookies[0].Name != "labgate_session" || cookies[0].MaxAge >= 0 {
+		t.Fatalf("expected a cleared browser session, got %d with %v", w.Code, cookies)
 	}
-	w := request(s, "POST", "/api/cli/poll", "", "", map[string]string{"id": id, "secret": secret}, false)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "token") {
-		t.Fatalf("approved pairing lost to flood: %d %s", w.Code, w.Body.String())
+	if w = request(s, "GET", "/api/session", raw, "web", nil, false); w.Code != 401 {
+		t.Fatal("browser session continued after sign-out", w.Code)
+	}
+	w = request(s, "POST", "/api/auth/sign-out", "", "web", nil, false)
+	if w.Code != 403 || len(w.Result().Cookies()) != 0 {
+		t.Fatal("sign-out outside a browser context changed cookies", w.Code)
+	}
+}
+
+func TestCLIPairingExpiresWhileWaitingForApproval(t *testing.T) {
+	s := testServer(t)
+	now := time.Unix(1800000005, 0).UTC()
+	s.Core.Now = func() time.Time { return now }
+	secret := strings.Repeat("s", 32)
+	w := request(s, "POST", "/api/cli/start", "", "", map[string]string{"secret": secret}, false)
+	var pair struct {
+		ID, Code  string
+		ExpiresIn int
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &pair); err != nil || w.Code != 200 || pair.ExpiresIn < 300 || pair.ExpiresIn > 360 {
+		t.Fatalf("expected terminal pairing with its deadline, got %d and %v", w.Code, err)
+	}
+	admin := session(t, s, "admin@ubu.ac.th", "web")
+	now = now.Add(time.Duration(pair.ExpiresIn) * time.Second)
+	if w = request(s, "POST", "/api/cli/approve", admin, "web", map[string]string{"code": pair.Code}, true); w.Code != 400 {
+		t.Fatal("expired pairing should ask the administrator to start again", w.Code)
+	}
+	if w = request(s, "POST", "/api/cli/poll", "", "", map[string]string{"id": pair.ID, "secret": secret}, false); w.Code != 400 {
+		t.Fatal("expired pairing should stop waiting in the terminal", w.Code)
 	}
 }

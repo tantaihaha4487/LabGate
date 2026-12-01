@@ -217,11 +217,11 @@ func TestEnrollmentAndRekeyCAS(t *testing.T) {
 	s := fixture(t)
 	ctx := context.Background()
 	identity := Identity{Name: "Machine", IP: "100.64.0.2", Pin: testPin}
-	out, e := s.Enroll(ctx, identity, false, "admin@ubu.ac.th")
+	out, e := s.Enroll(ctx, identity, false, "admin@ubu.ac.th", "")
 	if e != nil {
 		t.Fatal(e)
 	}
-	sameOut, e := s.Enroll(ctx, identity, false, "")
+	sameOut, e := s.Enroll(ctx, identity, false, "admin@ubu.ac.th", "")
 	if e != nil || out["webhookToken"] != sameOut["webhookToken"] {
 		t.Fatal(sameOut, e)
 	}
@@ -235,12 +235,12 @@ func TestEnrollmentAndRekeyCAS(t *testing.T) {
 	identity.ExpectedName = m.Name
 	identity.ExpectedIP = m.IP
 	identity.ExpectedPin = m.Pin
-	if _, e = s.Enroll(ctx, identity, true, ""); e == nil {
+	if _, e = s.Enroll(ctx, identity, true, "admin@ubu.ac.th", ""); e == nil {
 		t.Fatal("offline rekey accepted")
 	}
 	locked, active := true, false
 	s.Webhook(ctx, m.Token, "heartbeat", Report{Locked: &locked, Active: &active})
-	if _, e = s.Enroll(ctx, identity, true, ""); e != nil {
+	if _, e = s.Enroll(ctx, identity, true, "admin@ubu.ac.th", ""); e != nil {
 		t.Fatal(e)
 	}
 	m2, _ := machine(ctx, s.Store.DB, id)

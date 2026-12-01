@@ -1,8 +1,10 @@
 # Configuration
 
-Run `sudo labgate setup --server` for guided server configuration. It preserves existing secrets and key material and writes `/etc/labgate/server.json` atomically. It never prepares a database. Configuration and private keys must remain private; do not commit them.
+Run `sudo labgate setup --server` for guided server configuration. It preserves existing secrets and key material and writes `/etc/labgate/server.json` atomically. Run database readiness checks as the server service user. Keep configuration and private keys out of version control.
 
-The default server listens on `127.0.0.1:3000`. Put your approved HTTPS reverse proxy or Tailscale Funnel in front of it. Set the exact public origin in the wizard, without a trailing slash. For a Tailscale-only HTTP machine origin, use the canonical origin supported by the machine installer; remote admin clients require HTTPS.
+The packaged installer keeps `/etc/labgate` root-owned and gives `labgate-server` read access to the server configuration and default private key. When upgrading a packaged installation from an older release, use the updated installer to adopt the existing files and set their permissions before opening the setup wizard. Custom configuration and provisioning key directories must be controlled by root when running privileged setup. Keep any custom key readable by the service account, either as a service-owned `0600` file in a root-controlled directory or a root-owned `0640` file with a restricted group.
+
+The default server listens on `127.0.0.1:3000`. Put your approved HTTPS reverse proxy or Tailscale Funnel in front of it. Set the exact public origin in the wizard, without a trailing slash. Remote admin clients require HTTPS. For a Tailscale-only HTTP machine origin, use an IPv4 address or name that the machine can reach directly through its Linux `tailscale0` interface. See [machine setup](machines.md) for transport details.
 
 In Google Cloud, use a Web application OAuth client and register:
 
