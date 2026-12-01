@@ -1,13 +1,16 @@
 package machine
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"golang.org/x/sys/unix"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -171,10 +174,13 @@ func (m *Runtime) unmount(ctx context.Context, p string) error {
 }
 func (m *Runtime) seal(ctx context.Context) error {
 	p := m.path("/home/guest")
-	if e := m.unmount(ctx, p); e != nil {
+	if e := m.absent(ctx); e != nil {
 		return e
 	}
 	if e := safeDir(filepath.Dir(p), true); e != nil {
+		return e
+	}
+	if e := m.unmountGuestHome(ctx, p); e != nil {
 		return e
 	}
 	if e := os.MkdirAll(p, 0700); e != nil {
@@ -187,6 +193,190 @@ func (m *Runtime) seal(ctx context.Context) error {
 		return e
 	}
 	return os.Chmod(p, 0700)
+}
+
+var mountPathEscapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+
+func guestMounts(ctx context.Context, r io.Reader, home string) ([]string, error) {
+	var mounts []string
+	hasMounts := false
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// mountinfo fields are separated by ASCII spaces. A pathname can
+		// contain other whitespace that the kernel leaves unescaped.
+		fields := strings.Split(scanner.Text(), " ")
+		if len(fields) < 10 {
+			return nil, errors.New("invalid mount inventory")
+		}
+		hasMounts = true
+		target := mountPathEscapes.Replace(fields[4])
+		if target != home && !strings.HasPrefix(target, home+"/") {
+			continue
+		}
+		if filepath.Clean(target) != target {
+			return nil, errors.New("invalid guest mount path")
+		}
+		mounts = append(mounts, target)
+	}
+	if !hasMounts {
+		return nil, errors.Join(errors.New("missing mount inventory"), scanner.Err())
+	}
+	slices.SortFunc(mounts, func(a, b string) int {
+		return strings.Count(b, "/") - strings.Count(a, "/")
+	})
+	return mounts, scanner.Err()
+}
+
+func (m *Runtime) unmountGuestHome(ctx context.Context, home string) error {
+	inventory := func() ([]string, error) {
+		f, err := os.Open(m.path("/proc/self/mountinfo"))
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		return guestMounts(ctx, f, home)
+	}
+	mounts, err := inventory()
+	if err != nil || len(mounts) == 0 {
+		return err
+	}
+	// Remove deeper paths first. Re-read the table after progress so a child
+	// hidden by a stacked mount gets another chance once the stack changes.
+	for len(mounts) > 0 {
+		var lastErr error
+		for _, target := range mounts {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := unmountGuestPath(target); err != nil {
+				lastErr = err
+			}
+		}
+		remaining, err := inventory()
+		if err != nil {
+			return err
+		}
+		if len(remaining) >= len(mounts) {
+			return errors.Join(errors.New("guest mounts remain"), lastErr)
+		}
+		mounts = remaining
+	}
+	return nil
+}
+
+func openMountParent(target string) (int, error) {
+	const flags = unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fd, err := unix.Open("/", flags, 0)
+	if err != nil {
+		return -1, err
+	}
+	for part := range strings.SplitSeq(strings.Trim(filepath.Dir(target), "/"), "/") {
+		if part == "" {
+			continue
+		}
+		next, err := unix.Openat(fd, part, flags, 0)
+		unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+func unmountGuestPath(target string) error {
+	// Anchor each parent component without following symlinks. A final
+	// symlink cannot redirect umount to a different mount either.
+	fd, err := openMountParent(target)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	path := filepath.Join("/proc/self/fd", strconv.Itoa(fd), filepath.Base(target))
+	err = unix.Unmount(path, unix.UMOUNT_NOFOLLOW)
+	if errors.Is(err, unix.EBUSY) {
+		// A stopped FUSE server can leave inaccessible descendants behind.
+		// Guest processes are gone, so detach the guest-only mount tree and
+		// let the caller verify that its paths are clear in this namespace.
+		return unix.Unmount(path, unix.UMOUNT_NOFOLLOW|unix.MNT_DETACH)
+	}
+	return err
+}
+
+func scanGuestIPC(ctx context.Context, r io.Reader, idColumn, uid string, visit func(string) error) error {
+	scanner := bufio.NewScanner(r)
+	if !scanner.Scan() {
+		return errors.Join(errors.New("missing IPC inventory header"), scanner.Err())
+	}
+	header := strings.Fields(scanner.Text())
+	id := slices.Index(header, idColumn)
+	owner, creator := slices.Index(header, "uid"), slices.Index(header, "cuid")
+	if id < 0 || owner < 0 || creator < 0 {
+		return errors.New("invalid IPC inventory header")
+	}
+	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		fields := strings.Fields(scanner.Text())
+		if len(fields) != len(header) {
+			return errors.New("invalid IPC inventory record")
+		}
+		if fields[owner] == uid || fields[creator] == uid {
+			n, err := strconv.ParseUint(fields[id], 10, 31)
+			if err != nil {
+				return errors.New("invalid IPC object ID")
+			}
+			if err := visit(strconv.FormatUint(n, 10)); err != nil {
+				return err
+			}
+		}
+	}
+	return scanner.Err()
+}
+
+func (m *Runtime) clearGuestIPC(ctx context.Context, uid, table, idColumn, option string) error {
+	read := func(visit func(string) error) error {
+		f, err := os.Open(m.path("/proc/sysvipc/" + table))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return scanGuestIPC(ctx, f, idColumn, uid, visit)
+	}
+	// Scan the kernel inventory a line at a time. Batch deletion so large
+	// inventories do not require a subprocess per object.
+	const batchSize = 256
+	var removalErr error
+	args := make([]string, 0, batchSize*2)
+	flush := func() {
+		if len(args) > 0 {
+			if _, err := m.cmd(ctx, "ipcrm", args...); err != nil && removalErr == nil {
+				removalErr = err
+			}
+			args = args[:0]
+		}
+	}
+	if err := read(func(id string) error {
+		args = append(args, option, id)
+		if len(args) == cap(args) {
+			flush()
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	flush()
+	// A delete can race with normal removal. The fresh inventory determines
+	// whether any matching object actually remains.
+	err := read(func(string) error { return errors.New("guest IPC remains") })
+	if err != nil {
+		return errors.Join(err, removalErr)
+	}
+	return nil
 }
 func (m *Runtime) scratch(ctx context.Context) error {
 	if e := m.absent(ctx); e != nil {
@@ -240,34 +430,11 @@ func (m *Runtime) external(ctx context.Context) error {
 			}
 		}
 	}
-	for _, flag := range []string{"q", "m", "s"} {
-		inventory, e := m.cmd(ctx, "ipcs", "-"+flag, "-c")
-		if e != nil {
-			failures = append(failures, e)
-			continue
-		}
-		for _, line := range strings.Split(inventory, "\n") {
-			f := strings.Fields(line)
-			if len(f) >= 5 && (f[2] == "guest" || f[4] == "guest" || f[2] == uid || f[4] == uid) {
-				if n, err := strconv.ParseUint(f[0], 10, 64); err == nil {
-					if _, e = m.cmd(ctx, "ipcrm", "-"+flag, strconv.FormatUint(n, 10)); e != nil {
-						failures = append(failures, e)
-					}
-				}
-			}
-		}
-		check, e := m.cmd(ctx, "ipcs", "-"+flag, "-c")
-		if e != nil {
-			failures = append(failures, e)
-		} else {
-			for _, line := range strings.Split(check, "\n") {
-				f := strings.Fields(line)
-				if len(f) >= 5 && (f[2] == "guest" || f[4] == "guest" || f[2] == uid || f[4] == uid) {
-					failures = append(failures, errors.New("guest IPC remains"))
-				}
-			}
-		}
-	}
+	failures = append(failures,
+		m.clearGuestIPC(ctx, uid, "msg", "msqid", "-q"),
+		m.clearGuestIPC(ctx, uid, "shm", "shmid", "-m"),
+		m.clearGuestIPC(ctx, uid, "sem", "semid", "-s"),
+	)
 	ring, e := m.cmd(ctx, "keyctl", "get_persistent", "@s", uid)
 	if e != nil {
 		failures = append(failures, e)

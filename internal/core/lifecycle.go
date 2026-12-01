@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"labgate/internal/store"
 	"strings"
+	"time"
 )
 
 func lower(v string) string { return strings.ToLower(v) }
@@ -161,18 +162,18 @@ func (s *Service) Webhook(ctx context.Context, token, endpoint string, r Report)
 		if _, e = t.ExecContext(ctx, "UPDATE machines SET status=?,last_heartbeat=?,safety_hold_credential_id=? WHERE id=?", state, now, hold, m.ID); e != nil {
 			return e
 		}
-		if changed || !exists {
-			email := ""
-			if exists {
-				email = c.Email
-			}
-			if e = Audit(ctx, t, m.ID, email, event, "Terminal generation report acknowledged.", now); e != nil {
+		if changed {
+			if e = Audit(ctx, t, m.ID, c.Email, event, "Terminal generation report acknowledged.", now); e != nil {
 				return e
 			}
-			if timeout && changed && !c.Opened.Valid {
-				if e = Audit(ctx, t, m.ID, email, "password_timeout", "Password timed out before physical login.", now); e != nil {
+			if timeout && !c.Opened.Valid {
+				if e = Audit(ctx, t, m.ID, c.Email, "password_timeout", "Password timed out before physical login.", now); e != nil {
 					return e
 				}
+			}
+		} else if !exists {
+			if e = summarizeWebhookAnomaly(ctx, t, m.ID, event, "Unrecognized terminal generation reported.", now); e != nil {
+				return e
 			}
 		}
 		if changed || exact || heartbeat && len(ids) == 0 {
@@ -196,7 +197,12 @@ func unsafe(ctx context.Context, t *sql.Tx, m Machine, id string, now int64, sta
 		hold = merge(hold, v)
 	}
 	hold = merge(hold, id)
-	if _, e = t.ExecContext(ctx, "UPDATE guest_credentials SET revoked_at=?,machine_state_version=3 WHERE machine_id=? AND revoked_at IS NULL", now, m.ID); e != nil {
+	revoked, e := t.ExecContext(ctx, "UPDATE guest_credentials SET revoked_at=?,machine_state_version=3 WHERE machine_id=? AND revoked_at IS NULL", now, m.ID)
+	if e != nil {
+		return e
+	}
+	count, e := revoked.RowsAffected()
+	if e != nil {
 		return e
 	}
 	if _, e = t.ExecContext(ctx, "UPDATE machines SET status='occupied',last_heartbeat=?,safety_hold_credential_id=? WHERE id=?", now, hold, m.ID); e != nil {
@@ -209,5 +215,21 @@ func unsafe(ctx context.Context, t *sql.Tx, m Machine, id string, now int64, sta
 	if pending {
 		*status = "unsafe_pending"
 	}
-	return Audit(ctx, t, m.ID, "", "session_open", "Unsafe physical generation held for reconciliation.", now)
+	const detail = "Unsafe physical generation held for reconciliation."
+	if count != 0 {
+		return Audit(ctx, t, m.ID, "", "session_open", detail, now)
+	}
+	return summarizeWebhookAnomaly(ctx, t, m.ID, "session_open", detail, now)
+}
+
+const webhookAnomalyInterval = 15 * time.Minute
+
+// Keep one recent observation per machine and server-selected anomaly category.
+// Credential IDs supplied by the reporting machine never affect the key.
+func summarizeWebhookAnomaly(ctx context.Context, t *sql.Tx, machineID, event, detail string, now int64) error {
+	id := "webhook-anomaly:" + store.Hash(machineID+"\x00"+event)
+	_, err := t.ExecContext(ctx, `INSERT INTO audit_log(id,machine_id,event,detail,created_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET created_at=excluded.created_at WHERE audit_log.created_at<=?`,
+		id, machineID, event, detail, now, now-webhookAnomalyInterval.Milliseconds())
+	return err
 }

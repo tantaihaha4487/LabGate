@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base32"
 	"encoding/base64"
 	"errors"
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -30,12 +32,18 @@ type Auth struct {
 	mu       sync.Mutex
 	provider *oidc.Provider
 	oauth    oauth2.Config
-	// bindKey authenticates OAuth request cookies for this process only.
+	// bindKey authenticates OAuth request cookies and CLI pairing tickets for this process.
 	bindKey []byte
 }
 
-// maxPendingPairings bounds unapproved CLI pairings kept for five minutes.
-const maxPendingPairings = 1024
+const (
+	pairingWindow     = 5 * time.Minute
+	pairingNonceSize  = 7
+	pairingMACSize    = 8
+	pairingCodeLength = 24
+)
+
+var pairingEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 func NewAuth(c *core.Service) *Auth {
 	return &Auth{core: c, bindKey: []byte(store.Random(32)), oauth: oauth2.Config{ClientID: c.Config.GoogleID, ClientSecret: c.Config.GoogleSecret, RedirectURL: c.Config.Origin + "/api/auth/callback/google", Endpoint: google.Endpoint, Scopes: []string{oidc.ScopeOpenID, "email", "profile"}}}
@@ -188,9 +196,16 @@ func (a *Auth) Handle(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(405)
 			return
 		}
+		sameOrigin := r.Header.Get("Origin") == a.core.Config.Origin
+		if token(r) == "" && !sameOrigin {
+			w.WriteHeader(403)
+			return
+		}
 		u, raw, e := a.Session(ctx, r)
 		if e != nil {
-			a.cookie(w, "labgate_session", "", -1)
+			if sameOrigin {
+				a.cookie(w, "labgate_session", "", -1)
+			}
 			write(w, 200, map[string]bool{"ok": true})
 			return
 		}
@@ -213,7 +228,9 @@ func (a *Auth) Handle(w http.ResponseWriter, r *http.Request) {
 			problem(w, e)
 			return
 		}
-		a.cookie(w, "labgate_session", "", -1)
+		if u.Kind == "web" {
+			a.cookie(w, "labgate_session", "", -1)
+		}
 		write(w, 200, map[string]bool{"ok": true})
 	default:
 		w.WriteHeader(404)
@@ -238,6 +255,41 @@ func (a *Auth) createSession(ctx context.Context, u User) (string, error) {
 	})
 	return raw, e
 }
+
+func (a *Auth) pairingMAC(domain, value string) []byte {
+	m := hmac.New(sha256.New, a.bindKey)
+	m.Write([]byte(domain + "\x00" + value))
+	return m.Sum(nil)
+}
+
+func (a *Auth) pairingCodeMAC(nonce []byte, expires time.Time) []byte {
+	return a.pairingMAC("cli-code", string(nonce)+strconv.FormatInt(expires.Unix(), 10))[:pairingMACSize]
+}
+
+func (a *Auth) pairingExpiry(code string, now time.Time) (time.Time, bool) {
+	if len(code) != pairingCodeLength {
+		return time.Time{}, false
+	}
+	v, err := pairingEncoding.DecodeString(code)
+	if err != nil {
+		return time.Time{}, false
+	}
+	minute := now.Truncate(time.Minute)
+	for offset := time.Minute; offset <= pairingWindow+time.Minute; offset += time.Minute {
+		expires := minute.Add(offset)
+		if hmac.Equal(v[pairingNonceSize:], a.pairingCodeMAC(v[:pairingNonceSize], expires)) {
+			return expires, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func (a *Auth) pairingTicket(code, secret string) string {
+	return code + "." + base64.RawURLEncoding.EncodeToString(a.pairingMAC("cli-poll", code+store.Hash(secret)))
+}
+
+func validPairingSecret(secret string) bool { return len(secret) >= 32 && len(secret) <= 128 }
+
 func (a *Auth) Pair(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if r.Method != "POST" {
@@ -253,30 +305,21 @@ func (a *Auth) Pair(w http.ResponseWriter, r *http.Request) {
 			problem(w, e)
 			return
 		}
-		if len(b.Secret) < 32 || len(b.Secret) > 128 {
+		if !validPairingSecret(b.Secret) {
 			w.WriteHeader(400)
 			return
 		}
-		id := store.Random(24)
-		code := strings.ToUpper(store.Random(6))
-		expires := store.Time(a.core.Now().Add(5 * time.Minute))
-		e := a.core.Store.Tx(ctx, func(t *sql.Tx) error {
-			if _, e := t.ExecContext(ctx, "DELETE FROM go_pairings WHERE expires_at<=?", store.Time(a.core.Now())); e != nil {
-				return e
-			}
-			// Bound unauthenticated state without a shared limiter: evict the
-			// oldest unapproved pairings; approved ones await their own poll.
-			if _, e := t.ExecContext(ctx, "DELETE FROM go_pairings WHERE id IN (SELECT id FROM go_pairings WHERE approved_at IS NULL ORDER BY expires_at DESC,id DESC LIMIT -1 OFFSET ?)", maxPendingPairings-1); e != nil {
-				return e
-			}
-			_, e := t.ExecContext(ctx, "INSERT INTO go_pairings(id,secret_hash,code,expires_at) VALUES(?,?,?,?)", id, store.Hash(b.Secret), code, expires)
-			return e
-		})
-		if e != nil {
-			problem(w, e)
-			return
-		}
-		write(w, 200, map[string]any{"id": id, "code": code, "verificationUrl": a.core.Config.Origin + "/cli/approve", "expiresIn": 300})
+		now := a.core.Now()
+		// The code authenticates its expiry minute, so approval and polling can
+		// enforce the same deadline without writing state on an anonymous start.
+		expires := now.Truncate(time.Minute).Add(pairingWindow + time.Minute)
+		var proof [pairingNonceSize + pairingMACSize]byte
+		nonce := proof[:pairingNonceSize]
+		rand.Read(nonce)
+		copy(proof[pairingNonceSize:], a.pairingCodeMAC(nonce, expires))
+		code := pairingEncoding.EncodeToString(proof[:])
+		formattedCode := code[:8] + "-" + code[8:16] + "-" + code[16:]
+		write(w, 200, map[string]any{"id": a.pairingTicket(code, b.Secret), "code": formattedCode, "verificationUrl": a.core.Config.Origin + "/cli/approve", "expiresIn": (expires.Sub(now) + time.Second - 1) / time.Second})
 	case "/api/cli/approve":
 		u, raw, e := a.Session(ctx, r)
 		if e != nil {
@@ -294,14 +337,9 @@ func (a *Auth) Pair(w http.ResponseWriter, r *http.Request) {
 			problem(w, e)
 			return
 		}
-		res, e := a.core.Store.DB.ExecContext(ctx, "UPDATE go_pairings SET email=?,name=?,approved_at=? WHERE code=? AND expires_at>? AND approved_at IS NULL", u.Email, u.Name, store.Time(a.core.Now()), b.Code, store.Time(a.core.Now()))
-		if e != nil {
+		code := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(b.Code), "-", ""))
+		if e = a.approvePairing(ctx, code, u); e != nil {
 			problem(w, e)
-			return
-		}
-		n, _ := res.RowsAffected()
-		if n != 1 {
-			write(w, 400, map[string]string{"error": "Pairing code expired, unknown, or already approved"})
 			return
 		}
 		write(w, 200, map[string]bool{"ok": true})
@@ -314,36 +352,12 @@ func (a *Auth) Pair(w http.ResponseWriter, r *http.Request) {
 			problem(w, e)
 			return
 		}
-		raw := ""
-		pending := false
-		e := a.core.Store.Tx(ctx, func(t *sql.Tx) error {
-			var secret string
-			var email, name sql.NullString
-			e := t.QueryRowContext(ctx, "SELECT secret_hash,email,name FROM go_pairings WHERE id=? AND expires_at>?", b.ID, store.Time(a.core.Now())).Scan(&secret, &email, &name)
-			if e != nil || !equal(secret, store.Hash(b.Secret)) {
-				return &core.Error{Status: 400, Message: "Pairing expired or invalid"}
-			}
-			if !email.Valid {
-				pending = true
-				return nil
-			}
-			if !a.core.Config.Admin(email.String) {
-				return &core.Error{Status: 403, Message: "Administrator access removed"}
-			}
-			raw = store.Random(32)
-			if _, e = t.ExecContext(ctx, "DELETE FROM go_pairings WHERE id=?", b.ID); e != nil {
-				return e
-			}
-			if _, e = t.ExecContext(ctx, "INSERT INTO go_sessions(token_hash,email,name,expires_at,kind) VALUES(?,?,?,?, 'cli')", store.Hash(raw), email.String, name.String, store.Time(a.core.Now().Add(7*24*time.Hour))); e != nil {
-				return e
-			}
-			return core.Audit(ctx, t, "", email.String, "login", "CLI login", store.Time(a.core.Now()))
-		})
+		raw, e := a.pollPairing(ctx, b.ID, b.Secret)
 		if e != nil {
 			problem(w, e)
 			return
 		}
-		if pending {
+		if raw == "" {
 			write(w, 202, map[string]string{"status": "pending"})
 			return
 		}
@@ -351,4 +365,78 @@ func (a *Auth) Pair(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(404)
 	}
+}
+
+func (a *Auth) approvePairing(ctx context.Context, code string, u User) error {
+	invalid := &core.Error{Status: 400, Message: "Pairing code expired, unknown, or already approved"}
+	return a.core.Store.Tx(ctx, func(t *sql.Tx) error {
+		now := a.core.Now()
+		expires, valid := a.pairingExpiry(code, now)
+		if !valid {
+			return invalid
+		}
+		if _, err := t.ExecContext(ctx, "DELETE FROM go_pairings WHERE expires_at<=?", store.Time(now)); err != nil {
+			return err
+		}
+		res, err := t.ExecContext(ctx, `INSERT INTO go_pairings(id,secret_hash,code,expires_at,email,name,approved_at)
+			VALUES(?,'',?,?,?,?,?) ON CONFLICT DO NOTHING`, code, code, store.Time(expires), u.Email, u.Name, store.Time(now))
+		if err != nil {
+			return err
+		}
+		count, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return invalid
+		}
+		return nil
+	})
+}
+
+func (a *Auth) pollPairing(ctx context.Context, ticket, secret string) (string, error) {
+	invalid := &core.Error{Status: 400, Message: "Pairing expired or invalid"}
+	code, _, separated := strings.Cut(ticket, ".")
+	if !separated || len(code) != pairingCodeLength || !validPairingSecret(secret) || !equal(ticket, a.pairingTicket(code, secret)) {
+		return "", invalid
+	}
+	now := a.core.Now()
+	if _, valid := a.pairingExpiry(code, now); !valid {
+		return "", invalid
+	}
+	var email, name sql.NullString
+	err := a.core.Store.DB.QueryRowContext(ctx, "SELECT email,name FROM go_pairings WHERE id=? AND expires_at>?", code, store.Time(now)).Scan(&email, &name)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !email.Valid {
+		return "", invalid
+	}
+	if !a.core.Config.Admin(email.String) {
+		return "", &core.Error{Status: 403, Message: "Administrator access removed"}
+	}
+	raw := store.Random(32)
+	err = a.core.Store.Tx(ctx, func(t *sql.Tx) error {
+		now := a.core.Now()
+		// A consumed code stays present until its deadline so it cannot be approved again.
+		res, err := t.ExecContext(ctx, "UPDATE go_pairings SET email=NULL,name=NULL WHERE id=? AND email=? AND expires_at>?", code, email.String, store.Time(now))
+		if err != nil {
+			return err
+		}
+		count, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return invalid
+		}
+		if _, err = t.ExecContext(ctx, "INSERT INTO go_sessions(token_hash,email,name,expires_at,kind) VALUES(?,?,?,?, 'cli')", store.Hash(raw), email.String, name.String, store.Time(now.Add(7*24*time.Hour))); err != nil {
+			return err
+		}
+		return core.Audit(ctx, t, "", email.String, "login", "CLI login", store.Time(now))
+	})
+	return raw, err
 }

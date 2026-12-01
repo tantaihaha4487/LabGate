@@ -483,6 +483,8 @@ validate_source_tree() {
     [[ -x ${source_directory}/${helper} ]] || die "missing executable Go helper: ${helper}"
     [[ $(od -An -tx1 -N4 -- "${source_directory}/${helper}" | tr -d ' \n') == 7f454c46 ]] || die "helper is not an ELF binary: ${helper}"
   done
+  [[ -f ${source_directory}/../labgate-machine && ! -L ${source_directory}/../labgate-machine && -x ${source_directory}/../labgate-machine ]] \
+    || die "release is missing the LabGate machine API client"
   for script in install-machine.sh setup-machine.sh labgate-common.sh labgate-platform.sh; do
     bash -n "${source_directory}/${script}" || die "invalid installer glue: ${script}"
   done
@@ -689,43 +691,25 @@ tailscale_is_connected() {
 }
 
 check_pi_health() {
-  local body http_status
+  local body
 
-  new_runtime_file body
-  if ! http_status=$(curl --silent --show-error \
-    --connect-timeout 3 --max-time 10 --max-filesize 4096 --noproxy '*' \
-    --output "${body}" --write-out '%{http_code}' \
-    --url "${api_url}/api/health"); then
+  if ! body=$("${source_directory}/../labgate-machine" installer-api health "${api_url}"); then
     die "could not reach the Pi health endpoint at ${api_url}"
   fi
-  [[ ${http_status} == 200 ]] \
-    || die "Pi health endpoint returned HTTP ${http_status}"
-  [[ $(<"${body}") == "${EXPECTED_HEALTH_JSON}" ]] \
+  [[ ${body} == "${EXPECTED_HEALTH_JSON}" ]] \
     || die "Pi health endpoint is not a compatible LabGate enrollment API v${EXPECTED_ENROLLMENT_VERSION}"
 }
 
 check_registration_readiness() {
-  local auth_config body http_status
+  local body
 
   labgate_validate_registration_secret "${registration_secret}" \
     || die "registration secret is not a valid 20-256 character RFC 6750 b64token"
-  new_runtime_file auth_config
-  new_runtime_file body
-  {
-    printf 'header = "Authorization: Bearer %s"\n' "${registration_secret}"
-    printf 'header = "Accept: application/json"\n'
-  } >"${auth_config}"
-  if ! http_status=$(curl --config "${auth_config}" \
-    --silent --show-error --connect-timeout 3 --max-time 10 \
-    --max-filesize 4096 --noproxy '*' \
-    --output "${body}" --write-out '%{http_code}' \
-    --url "${api_url}/api/admin/register-machine"); then
+  if ! body=$(printf '%s\n' "${registration_secret}" | \
+    "${source_directory}/../labgate-machine" installer-api readiness "${api_url}"); then
     die "could not reach the Pi registration-readiness endpoint"
   fi
-  : >"${auth_config}"
-  [[ ${http_status} == 200 ]] \
-    || die "Pi registration-readiness endpoint returned HTTP ${http_status}"
-  [[ $(<"${body}") == "${EXPECTED_REGISTRATION_JSON}" ]] \
+  [[ ${body} == "${EXPECTED_REGISTRATION_JSON}" ]] \
     || die "Pi registration-readiness response is incompatible"
 }
 
@@ -855,8 +839,6 @@ run_hardened_setup() {
   export LABGATE_MACHINE_NAME=${machine_name}
   export LABGATE_PASSWORD_LENGTH=${password_length}
   export LABGATE_KEEP_GUEST_HOME=${guest_home_mode}
-  export NO_PROXY='*'
-  export no_proxy='*'
   unset LABGATE_PAM_FILE LABGATE_MIGRATE_LEGACY_OUTBOX 2>/dev/null || true
   if (( fresh_install == 1 )); then
     export LABGATE_REGISTRATION_SECRET=${registration_secret}

@@ -28,6 +28,7 @@ func TestRootMachineUninstall(t *testing.T) {
 	root := t.TempDir()
 	r := &fakeRunner{root: root}
 	m := New(root, r)
+	writeCleanupInventories(t, m)
 	for _, p := range []string{"/etc/pam.d", "/etc/labgate", "/home", "/tmp", "/var/tmp", "/dev/shm", "/run/user", "/root"} {
 		if err := os.MkdirAll(m.path(p), 0755); err != nil {
 			t.Fatal(err)

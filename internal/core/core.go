@@ -3,8 +3,10 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"labgate/internal/config"
 	"labgate/internal/store"
 	"math/big"
@@ -248,9 +250,13 @@ type Identity struct {
 	ExpectedPin  *string `json:"expectedSshHostKeySha256"`
 }
 
-func (s *Service) Enroll(ctx context.Context, v Identity, rekey bool, email string) (map[string]any, error) {
+func (s *Service) Enroll(ctx context.Context, v Identity, rekey bool, email, proof string) (map[string]any, error) {
 	if !namePattern.MatchString(v.Name) || !ValidIP(v.IP) || !ValidPin(v.Pin) {
 		return nil, fail(400, "Valid name, canonical Tailscale IPv4 and Ed25519 SHA256 pin required")
+	}
+	admin := s.Config.Admin(email)
+	if rekey && !admin {
+		return nil, fail(403, "Administrator required")
 	}
 	out := map[string]any{}
 	e := s.Store.Tx(ctx, func(t *sql.Tx) error {
@@ -306,10 +312,20 @@ func (s *Service) Enroll(ctx context.Context, v Identity, rekey bool, email stri
 			if len(matches) != 1 || m.Name != v.Name || m.IP != v.IP || m.Pin == nil || *m.Pin != v.Pin {
 				return fail(409, "Machine identity conflict; use drained rekey")
 			}
+			if !admin && (proof == "" || subtle.ConstantTimeCompare([]byte(proof), []byte(m.Token)) != 1) {
+				return fail(409, "Machine already enrolled; recover its token in the administrator console")
+			}
 			out["webhookToken"] = m.Token
 			return nil
 		}
 		id, token := store.ID(), store.Random(32)
+		if proof != "" {
+			decoded, err := hex.DecodeString(proof)
+			if err != nil || len(decoded) != 32 || hex.EncodeToString(decoded) != proof {
+				return fail(400, "Invalid fresh enrollment token")
+			}
+			token = proof
+		}
 		_, e = t.ExecContext(ctx, "INSERT INTO machines(id,name,tailscale_ip,ssh_host_key_sha256,webhook_token,status,is_hidden) VALUES(?,?,?,?,?,'offline',0)", id, v.Name, v.IP, v.Pin, token)
 		out["webhookToken"] = token
 		return e

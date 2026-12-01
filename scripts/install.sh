@@ -17,6 +17,34 @@ if [[ -z ${role} ]]; then
   printf 'Install LabGate:\n  1) Pi / server\n  2) Admin client\n  3) Lab machine\n'
   read -r -p 'Choose [1–3]: ' role
 fi
+
+protect_server_files() {
+  local file owner service_uid staged
+  service_uid=$(id -u labgate-server)
+  for file in /etc/labgate/server.json /etc/labgate/provisioner_key; do
+    [[ -e ${file} || -L ${file} ]] || continue
+    if [[ ! -f ${file} || -L ${file} || $(stat -c '%h' -- "${file}") != 1 ]]; then
+      printf 'Server setup requires a regular, unlinked file: %s\n' "${file}" >&2
+      return 1
+    fi
+    owner=$(stat -c '%u' -- "${file}")
+    if [[ ${owner} != 0 && ${owner} != "${service_uid}" ]]; then
+      printf 'Unexpected ownership for server file: %s\n' "${file}" >&2
+      return 1
+    fi
+    if [[ ${owner} == 0 && $(stat -c '%G:%a' -- "${file}") == labgate-server:640 ]]; then
+      continue
+    fi
+    staged=$(mktemp /etc/labgate/.adopt.XXXXXX) || return 1
+    # The old inode may still have a writable descriptor held by the service.
+    if ! install -o root -g labgate-server -m 0640 -- "${file}" "${staged}" \
+      || ! mv -fT -- "${staged}" "${file}"; then
+      rm -f -- "${staged}"
+      return 1
+    fi
+  done
+}
+
 case ${role} in
   1|server)
     [[ ${EUID} -eq 0 ]] || exec sudo -- "$0" server
@@ -27,10 +55,17 @@ case ${role} in
     printf 'u labgate-server - "LabGate server" /var/lib/labgate-server /usr/sbin/nologin\n' >/etc/sysusers.d/labgate-server.conf
     systemd-sysusers /etc/sysusers.d/labgate-server.conf
     install -d -o labgate-server -g labgate-server -m 0700 /var/lib/labgate-server
-    /usr/local/bin/labgate setup --server
-    chown root:labgate-server /etc/labgate
-    chmod 0750 /etc/labgate
-    chown labgate-server:labgate-server /etc/labgate/server.json /etc/labgate/provisioner_key
+    if [[ -e /etc/labgate || -L /etc/labgate ]]; then
+      if [[ ! -d /etc/labgate || -L /etc/labgate || $(stat -c '%u' -- /etc/labgate) != 0 ]] \
+        || (( (8#$(stat -c '%a' -- /etc/labgate) & 8#022) != 0 )); then
+        printf 'Server setup requires a root-controlled /etc/labgate directory.\n' >&2
+        exit 1
+      fi
+    fi
+    install -d -o root -g labgate-server -m 0750 /etc/labgate
+    protect_server_files
+    /usr/local/bin/labgate setup --server --config /etc/labgate/server.json
+    protect_server_files
     cat >/etc/systemd/system/labgate.service <<'UNIT'
 [Unit]
 Description=LabGate server
@@ -53,7 +88,7 @@ ReadWritePaths=/var/lib/labgate-server
 WantedBy=multi-user.target
 UNIT
     systemctl daemon-reload
-    if /usr/local/bin/labgate check >/dev/null 2>&1; then
+    if runuser -u labgate-server -- /usr/local/bin/labgate check --config /etc/labgate/server.json >/dev/null 2>&1; then
       systemctl enable --now labgate
       printf 'Installed and started with the existing prepared database.\n'
       exit 0

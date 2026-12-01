@@ -158,8 +158,12 @@ func (c Config) Validate() error {
 		return errors.New("provisioner key path must be absolute")
 	}
 	s, e := os.Lstat(c.KeyPath)
-	if e != nil || !s.Mode().IsRegular() || s.Size() == 0 || s.Mode().Perm() != 0600 {
-		return errors.New("provisioner key must be a nonempty regular file with mode 0600")
+	if e != nil || !s.Mode().IsRegular() || s.Size() == 0 {
+		return errors.New("provisioner key must be a nonempty regular file")
+	}
+	mode := s.Mode().Perm()
+	if mode != 0600 && (mode != 0640 || s.Sys().(*syscall.Stat_t).Uid != 0) {
+		return errors.New("provisioner key must use mode 0600 or be root-owned with mode 0640")
 	}
 	raw, err := os.ReadFile(c.KeyPath)
 	if err != nil {
